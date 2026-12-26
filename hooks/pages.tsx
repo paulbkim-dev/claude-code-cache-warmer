@@ -132,7 +132,7 @@ const configPageOf = (
 const ANALYTICS_ROWS: [label: string, valueOf: (totals: Totals) => string][] = [
   ["Refreshes", (totals) => String(totals.refreshes)],
   ["Warming fee", (totals) => formatUsd(totals.costUsd)],
-  ["  no prompt followed", (totals) => formatUsd(totals.wastedUsd)],
+  ["  no kept prompt", (totals) => formatUsd(totals.wastedUsd)],
   ["Prompts kept", (totals) => String(totals.kept)],
   ["Rewrites avoided", (totals) => formatUsd(totals.keptUsd)],
   ["1h gaps bridged", (totals) => formatUsd(totals.bridgedUsd)],
@@ -158,7 +158,7 @@ const analyticsPageOf = (
       ...ANALYTICS_ROWS.map(([label, valueOf]) => [
         label,
         valueOf(totals),
-        valueOf(allTime),
+        allTime ? valueOf(allTime) : "—",
       ]),
     ],
     [true, false, false],
@@ -177,7 +177,9 @@ const analyticsPageOf = (
         </Text>
       ))}
       <Text key="since" dimColor>
-        {`All time since ${new Date(allTime.since).toISOString().slice(0, 10)}`}
+        {allTime
+          ? `All time since ${new Date(allTime.since).toISOString().slice(0, 10)}`
+          : "All-time totals unavailable"}
       </Text>
       {BASIS_LINES.map((line, index) => (
         <Text key={`basis:${index}`} dimColor>

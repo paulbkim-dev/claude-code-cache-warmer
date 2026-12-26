@@ -65,7 +65,8 @@ test(
     expect((await runPreview($)).text).toBe(
       "Cache warmer band preview started.",
     );
-    const band = await mountBand($);
+    const requestId = "animated-band";
+    const band = await mountBand($, requestId);
     const line = async () =>
       (await band.find({ type: "Text", text: /^☕ cache warmer / }))?.text;
     expect(await line()).toBe(
@@ -79,9 +80,11 @@ test(
     expect(blits).toHaveLength(30);
     expect(
       blits.every(
-        ({ key, cells }) => key === "mascot" && cells.length === 3136,
+        ({ requestId: target, key, cells }) =>
+          target === requestId && key === "mascot" && cells.length === 3136,
       ),
     ).toBe(true);
+    expect(new Set(blits.map(({ cells }) => cells)).size).toBeGreaterThan(1);
     await clock.advance(5000);
     expect(await line()).toMatch(/· Cache warmed ·/);
     await clock.advance(5500);
@@ -116,7 +119,10 @@ test("the band button cycles default, simplified and off; simplified is one line
   expect(blits).toHaveLength(0);
   await pane.press({ key: "toggle:band" });
   await pane.unmount();
-  expect(configSets).toEqual(["simplified", "off"]);
+  expect(configSets).toEqual([
+    { key: "cache-warmer.band", value: "simplified" },
+    { key: "cache-warmer.band", value: "off" },
+  ]);
   expect(
     await band.find({ type: "Text", text: /^☕ cache warmer / }),
   ).toBeUndefined();

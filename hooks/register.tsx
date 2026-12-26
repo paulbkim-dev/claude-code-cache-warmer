@@ -26,6 +26,7 @@ import type {
   Status,
   Totals,
   Ttl,
+  Usage,
   Warming,
 } from "../types";
 import { MASCOT_ROWS, TERMINAL_DEFAULT, cellsOf } from "./mascot";
@@ -123,10 +124,7 @@ const totals = atom(
   { plugin: "cache-warmer", key: "totals" } as const,
   ZERO_TOTALS,
 );
-const allTime = atom({ plugin: "cache-warmer", key: "allTime" } as const, {
-  ...ZERO_TOTALS,
-  since: 0,
-});
+const allTime = atom({ plugin: "cache-warmer", key: "allTime" } as const, null);
 const now = atom({ plugin: "cache-warmer", key: "now" } as const, 0);
 const warming = atom({ plugin: "cache-warmer", key: "warming" } as const, {
   anchor: null,
@@ -158,6 +156,9 @@ let syncs = 0;
 // The anchor a refresh has claimed, one object per refresh; schedule() leaves
 // the anchor until chain() records the refresh.
 let forking: { at: number } | undefined;
+let dispatchVersion = 0;
+const dispatchWrites = new Set<Promise<unknown>>();
+let clearingSettings = Promise.resolve();
 // Debug log appends and all-time store updates each run one at a time, since
 // each reads and rewrites the whole value; a failed one is logged and the next runs.
 let debugWrites = Promise.resolve();
@@ -168,6 +169,34 @@ type Scene = Pick<Notice, "mood" | "startedAt" | "since">;
 type DebugLine =
   | (Omit<Refresh, "at"> & { at: string; phase: "run" | "idle"; ttl: Ttl })
   | { at: string; reason: string };
+
+// A fork checks that its inputs stayed stable across the asynchronous reads.
+const trackDispatchWrite = async <T,>(apply: () => Promise<T>) => {
+  dispatchVersion += 1;
+  const write = apply();
+  dispatchWrites.add(write);
+  try {
+    return await write;
+  } finally {
+    dispatchWrites.delete(write);
+    dispatchVersion += 1;
+  }
+};
+
+const updateWarming = ($: EngineInterface, apply: (value: Frozen<Warming>) => Warming) =>
+  trackDispatchWrite(() => update($, warming, apply));
+
+const updateIdleLimits = ($: EngineInterface, apply: (value: Frozen<IdleLimits>) => IdleLimits) =>
+  trackDispatchWrite(() => update($, idleLimits, apply));
+
+const dispatchSnapshot = async ($: EngineInterface) => {
+  await Promise.allSettled(dispatchWrites);
+  const version = dispatchVersion;
+  const warmingState = await read($, warming);
+  const limits = await read($, idleLimits);
+  const at = await $.clock.now();
+  return { version, ...warmingState, limits, at };
+};
 
 const effectiveTtl = async ($: EngineInterface): Promise<Ttl> =>
   (await read($, isForced)) ? "5m" : read($, ttl);
@@ -206,6 +235,11 @@ const storedAllTime = async ($: EngineInterface) => {
   return stored && { ...ZERO_TOTALS, ...stored };
 };
 
+const logStoreError = ($: EngineInterface, operation: "read" | "save", error: unknown) =>
+  $.ui.log(
+    `Cache warmer could not ${operation} its all-time totals: ${error instanceof Error ? error.message : String(error)}`,
+  );
+
 const addToAllTime = async ($: EngineInterface, delta: Partial<Totals>) => {
   const next = addTotals(
     (await storedAllTime($)) ?? { ...ZERO_TOTALS, since: await $.clock.now() },
@@ -222,9 +256,7 @@ const addToTotals = async ($: EngineInterface, delta: Partial<Totals>) => {
     try {
       await addToAllTime($, delta);
     } catch (error) {
-      $.ui.log(
-        `Cache warmer could not save its all-time totals: ${error instanceof Error ? error.message : String(error)}`,
-      );
+      logStoreError($, "save", error);
     }
   });
   await allTimeWrites;
@@ -241,17 +273,36 @@ const reportStop = async ($: EngineInterface, reason: string) => {
 // Compaction, /clear, a session's end and a model switch forget the chain:
 // only the next prompt's turn.step starts warming again, and the chain's fee
 // is wasted now, since no prompt will judge it.
-const forget = async ($: EngineInterface, reason: string) => {
+const forget = async ($: EngineInterface, reason: string, isClear = false) => {
   timer?.cancel();
   timer = undefined;
-  const { anchor } = await read($, warming);
-  if (anchor && anchor.feeUsd > 0)
-    await addToTotals($, { wastedUsd: anchor.feeUsd });
-  await update($, warming, (current): Warming => ({
-    ...current,
-    anchor: null,
-  }));
-  await reportStop($, reason);
+  let feeUsd = 0;
+  const detached = updateWarming($, (current): Warming => {
+    feeUsd = current.anchor?.feeUsd ?? 0;
+    return { ...current, anchor: null };
+  });
+  try {
+    if (isClear) {
+      // /clear starts a new session ID without session.start.
+      const reset = clearingSettings.then(async () => {
+        await detached;
+        try {
+          await update($, isLocked, () => false);
+          await applyDefault($, await read($, defaultTtl));
+        } finally {
+          await reportStop($, reason);
+        }
+      });
+      clearingSettings = reset.catch(() => undefined);
+      await reset;
+    } else {
+      await detached;
+      await reportStop($, reason);
+    }
+  } finally {
+    await detached;
+    if (feeUsd > 0) await addToTotals($, { wastedUsd: feeUsd });
+  }
 };
 
 // Stops the chain anchored at `at`, adding `feeUsd` to it, until the next
@@ -264,7 +315,7 @@ const stopChain = async (
   feeUsd = 0,
 ) => {
   let isStopped = false;
-  await update($, warming, (state): Warming => {
+  await updateWarming($, (state): Warming => {
     const { anchor } = state;
     isStopped = anchor?.at === at && !anchor.isStopped;
     if (!anchor || !isStopped) return state;
@@ -296,16 +347,8 @@ const schedule = async ($: EngineInterface) => {
       `${formatDuration(horizon)} run limit reached`,
     );
   const limit = limits[current.ttl];
-  if (phase === "idle" && current.idleRefreshes >= limit) {
-    const isStopped = await stopChain(
-      $,
-      current.at,
-      `${limit} idle refreshes reached`,
-    );
-    // A limit of 0 turned idle warming off on purpose; it needs no warning.
-    if (isStopped && limit > 0) await warnIdleLimit($, current, limit, prompt);
-    return isStopped;
-  }
+  if (phase === "idle" && current.idleRefreshes >= limit)
+    return stopAtIdleLimit($, current, limit, prompt);
   const decision = decide(
     current.model,
     current.promptTokens,
@@ -451,20 +494,24 @@ const showNotice = async (
   hideNotice = undefined;
   const shownAs = ++notices;
   const at = await $.clock.now();
-  await update($, notice, (current): Notice => ({
-    ...shown,
-    ending,
-    startedAt: current?.startedAt ?? at,
-    since: current?.mood === shown.mood ? current.since : at,
-    heldAt: null,
-    prompt,
-  }));
+  await update($, notice, (current) => {
+    if (shownAs !== notices) return current;
+    return {
+      ...shown,
+      ending,
+      startedAt: current?.startedAt ?? at,
+      since: current?.mood === shown.mood ? current.since : at,
+      heldAt: null,
+      prompt,
+    };
+  });
   await syncAnimation($);
   if (ending !== "stays" && shownAs === notices)
     hideNotice = $.clock.after(
       NOTICE_MS,
       () => void endNotice($, shownAs, ending),
     );
+  return shownAs;
 };
 
 // The notice on show: a held one from before the latest prompt is gone, even
@@ -517,6 +564,17 @@ const warnIdleLimit = async (
   await appendNotice($, `☕ ${current.ttl} · ${head} · ${detail}`);
 };
 
+const stopAtIdleLimit = async (
+  $: EngineInterface,
+  current: Anchor,
+  limit: number,
+  prompt: number,
+) => {
+  const isStopped = await stopChain($, current.at, `${limit} idle refreshes reached`);
+  if (isStopped && limit > 0) await warnIdleLimit($, current, limit, prompt);
+  return isStopped;
+};
+
 const record = async (
   $: EngineInterface,
   entry: Refresh,
@@ -541,7 +599,7 @@ const extend = async (
   phase: "run" | "idle",
 ) => {
   let isChained = false;
-  await update($, warming, (state): Warming => {
+  await updateWarming($, (state): Warming => {
     const { anchor } = state;
     isChained = anchor?.at === current.at && !anchor.isStopped;
     if (!anchor || !isChained) return state;
@@ -642,6 +700,7 @@ const forkFor = async (
   current: Anchor,
   phase: "run" | "idle",
   outputTokens: number,
+  claim: { at: number },
 ) => {
   const prompt = prompts;
   const at = await $.clock.now();
@@ -659,7 +718,7 @@ const forkFor = async (
   if (decision.reason) return stopChain($, current.at, decision.reason);
   await update($, status, (): Status => ({ state: "refreshing" }));
   stopPreview();
-  await showNotice(
+  const shownAs = await showNotice(
     $,
     {
       ttl: current.ttl,
@@ -669,6 +728,34 @@ const forkFor = async (
     },
     "stays",
   );
+  let latest = await dispatchSnapshot($);
+  while (latest.version !== dispatchVersion || dispatchWrites.size > 0)
+    latest = await dispatchSnapshot($);
+  const sentAt = latest.at;
+  const active =
+    forking === claim &&
+    latest.anchor?.at === current.at &&
+    !latest.anchor.isStopped;
+  const sendPhase = latest.isRunning ? "run" : "idle";
+  const sendDecision = sendPhase === phase
+    ? decision
+    : decide(
+        current.model,
+        current.promptTokens,
+        current.ttl,
+        sendPhase,
+        latest.outputTokens,
+      );
+  const late = sentAt > deadlineOf(current.lastAt, current.ttl);
+  const limit = latest.limits[current.ttl];
+  const limited = sendPhase === "idle" && current.idleRefreshes >= limit;
+  if (!active || late || limited || !sendDecision?.isWarm) {
+    await endNotice($, shownAs, "fades");
+    if (!active) return;
+    if (late) return stopChain($, current.at, "refresh deadline missed");
+    if (limited) return stopAtIdleLimit($, current, limit, prompt);
+    return stopChain($, current.at, sendDecision?.reason ?? `no price for ${current.model}`);
+  }
   const reply = await sendFork($);
   if (reply instanceof Error) {
     await showNotice(
@@ -693,7 +780,7 @@ const forkFor = async (
     );
     return stopChain($, current.at, "nothing to refresh");
   }
-  await settle($, current, at, phase, decision.missUsd, reply, prompt);
+  await settle($, current, sentAt, sendPhase, sendDecision.missUsd, reply, prompt);
 };
 
 // The refresh claims its anchor until chain() records it there, so a
@@ -705,7 +792,7 @@ const refresh = async ($: EngineInterface) => {
   const claim = { at: current.at };
   forking = claim;
   try {
-    await forkFor($, current, isRunning ? "run" : "idle", outputTokens);
+    await forkFor($, current, isRunning ? "run" : "idle", outputTokens, claim);
   } finally {
     if (forking === claim) forking = undefined;
   }
@@ -772,7 +859,7 @@ const setLimit = async ($: EngineInterface, limitTtl: Ttl, count: number) => {
   const answer = await $.config.set({ key: IDLE_KEYS[limitTtl], value });
   if (answer.deny !== undefined)
     return logDenied($, `${limitTtl} idle limit`, answer.deny);
-  await update($, idleLimits, (limits) => ({ ...limits, [limitTtl]: value }));
+  await updateIdleLimits($, (limits) => ({ ...limits, [limitTtl]: value }));
   if ((await read($, status)).state === "scheduled") await schedule($);
 };
 
@@ -798,7 +885,7 @@ const tick = async ($: EngineInterface) => {
 // A reload from 0.5 kept state written without the 0.6 fields.
 const migrate = async ($: EngineInterface) => {
   await update($, totals, (current) => ({ ...ZERO_TOTALS, ...current }));
-  await update($, warming, (current): Warming => ({
+  await updateWarming($, (current): Warming => ({
     ...current,
     anchor: current.anchor && {
       ...current.anchor,
@@ -827,17 +914,25 @@ const startSession = async (
   const forced = await $.env.get("FORCE_PROMPT_CACHING_5M");
   await update($, isForced, () => forced === "1" || forced === "true");
   await update($, defaultTtl, () => option);
-  await update($, idleLimits, () => limits);
+  await updateIdleLimits($, () => limits);
   await update($, bandStyle, () => band);
   // A reload after the first response keeps the lifetime the cache was written
   // with, and one after a Session page choice keeps that choice.
   const isKept = (await read($, isLocked)) || (await read($, isSessionTtl));
   await setTtl($, isKept ? await read($, ttl) : option);
   await migrate($);
-  const stored = await storedAllTime($);
-  const total = stored ?? { ...ZERO_TOTALS, since: await $.clock.now() };
-  if (!stored) await $.store.set(ALL_TIME_KEY, total);
-  await update($, allTime, () => total);
+  const stored = await storedAllTime($).catch((error) => {
+    logStoreError($, "read", error);
+    return null;
+  });
+  if (stored === null) {
+    await update($, allTime, () => null);
+  } else {
+    const total = stored ?? { ...ZERO_TOTALS, since: await $.clock.now() };
+    if (!stored)
+      await $.store.set(ALL_TIME_KEY, total).catch((error) => logStoreError($, "save", error));
+    await update($, allTime, () => total);
+  }
   isStill = (await $.config.list()).some(
     (row) => row.key === "reduceMotion" && row.value === true,
   );
@@ -914,14 +1009,16 @@ const judgeChain = async (
   $: EngineInterface,
   previous: Anchor | null,
   at: number,
-  cacheRead: number,
+  usage: Usage,
 ) => {
   if (!previous) return;
+  const { cacheRead } = usage;
+  const inputTokens = promptTokensOf(usage);
   const isRead = cacheRead >= previous.promptTokens / 2;
   const isKept =
     previous.refreshes > 0 && at - previous.at > TTL_MS[previous.ttl] && isRead;
   // Without this mod a 5m cache would have expired too, so a kept prompt avoided a 5m rewrite.
-  const keptUsd = isKept ? missCostOf(previous.model, cacheRead, "5m") : null;
+  const keptUsd = isKept ? missCostOf(previous.model, cacheRead, "5m", inputTokens) : null;
   if (keptUsd !== null) await addToTotals($, { kept: 1, keptUsd });
   else if (previous.feeUsd > 0)
     await addToTotals($, { wastedUsd: previous.feeUsd });
@@ -931,7 +1028,7 @@ const judgeChain = async (
     previous.ttl === "1h" &&
     at - previous.at > TTL_MS["5m"];
   const bridgedUsd = isBridged
-    ? missCostOf(previous.model, cacheRead, "5m")
+    ? missCostOf(previous.model, cacheRead, "5m", inputTokens)
     : null;
   if (bridgedUsd !== null) await addToTotals($, { bridgedUsd });
 };
@@ -942,6 +1039,7 @@ const stepTurn = async function* (
   next: StreamNext<"turn.step">,
 ): AsyncGenerator<TurnStepChunk, TurnStepResult> {
   if (e.agentId !== undefined) return yield* next(e);
+  await clearingSettings;
   const at = await $.clock.now();
   const before = (await read($, warming)).anchor;
   // The lifetime this request is sent with; a choice made while it runs applies to the next one.
@@ -950,28 +1048,30 @@ const stepTurn = async function* (
   if (!result.usage) return result;
   await update($, isLocked, () => true);
   const usage = usageOf(result.usage);
-  await judgeChain($, before, at, usage.cacheRead);
+  await judgeChain($, before, at, usage);
   const premiumUsd =
     entryTtl === "1h" ? premiumOf(result.usage.model, usage) : null;
   if (premiumUsd) await addToTotals($, { premiumUsd });
   // Refreshes that settled while this request ran came after it, so they start the new chain.
-  const after = (await read($, warming)).anchor;
-  const isSameChain = before !== null && after?.at === before.at;
   const model = result.usage.model;
-  await update($, warming, (current): Warming => ({
-    ...current,
-    anchor: {
-      at,
-      lastAt: at,
-      model,
-      promptTokens: promptTokensOf(usage),
-      ttl: entryTtl,
-      refreshes: isSameChain ? after.refreshes - before.refreshes : 0,
-      idleRefreshes: 0,
-      feeUsd: isSameChain ? after.feeUsd - before.feeUsd : 0,
-      isStopped: false,
-    },
-  }));
+  await updateWarming($, (current): Warming => {
+    const after = current.anchor;
+    const isSameChain = before !== null && after?.at === before.at;
+    return {
+      ...current,
+      anchor: {
+        at,
+        lastAt: at,
+        model,
+        promptTokens: promptTokensOf(usage),
+        ttl: entryTtl,
+        refreshes: isSameChain ? after.refreshes - before.refreshes : 0,
+        idleRefreshes: 0,
+        feeUsd: isSameChain ? after.feeUsd - before.feeUsd : 0,
+        isStopped: false,
+      },
+    };
+  });
   // A request that read and wrote no cache left nothing to keep warm: prompt caching is off, or the prompt is under the model's minimum.
   if (usage.cacheRead + usage.cacheWrite === 0)
     await stopChain($, at, "the last request cached nothing");
@@ -985,7 +1085,7 @@ const onTurnStart: Hook<"turn.start"> = async ($, e, next) => {
   if (e.agentId !== undefined) return next(e);
   prompts += 1;
   const prompt = prompts;
-  await update($, warming, (current): Warming => ({
+  await updateWarming($, (current): Warming => ({
     ...current,
     isRunning: true,
   }));
@@ -998,7 +1098,7 @@ const onTurnStart: Hook<"turn.start"> = async ($, e, next) => {
 
 const onTurnComplete: Hook<"turn.complete"> = async ($, e, next) => {
   if (e.agentId === undefined) {
-    await update($, warming, (current): Warming => ({
+    await updateWarming($, (current): Warming => ({
       ...current,
       isRunning: false,
     }));
@@ -1025,7 +1125,7 @@ const setIdleFromConfig = async (
   const answer = await next({ ...e, value: limitOf(e.value) });
   if (answer.deny === undefined) {
     const value = limitOf(answer.value);
-    await update($, idleLimits, (limits) => ({ ...limits, [limitTtl]: value }));
+    await updateIdleLimits($, (limits) => ({ ...limits, [limitTtl]: value }));
     if ((await read($, status)).state === "scheduled") await schedule($);
   }
   return answer;
@@ -1074,7 +1174,8 @@ const renderPane = async (
     totals: await read($, totals),
     allTime: await read($, allTime),
     list: await read($, refreshes),
-    logPath: shown === "main" && debugOn ? await debugPathOf($) : "",
+    logPath:
+      shown === "main" && debugOn ? await debugPathOf($).catch(() => "") : "",
     at: Math.max(await read($, now), await $.clock.now()),
     width: e.props.bodyColumns,
     rows: e.props.scroll.bodyRows,
@@ -1154,9 +1255,7 @@ export const register: Register = (on, options) => {
     return answer;
   });
   on("turn.start", onTurnStart);
-  on("turn.step", async function* ($, e, next) {
-    return yield* stepTurn($, e, next);
-  });
+  on("turn.step", stepTurn);
   on("turn.complete", onTurnComplete);
   on("session.compact", async ($, e, next) => {
     const answer = await next(e);
@@ -1165,13 +1264,8 @@ export const register: Register = (on, options) => {
   });
   // Every ending forgets the chain, so its fee is settled before the process can exit.
   on("session.end", async ($, e, next) => {
-    if (e.reason !== "clear") await forget($, "session ended");
-    else {
-      await forget($, "conversation cleared");
-      await update($, isLocked, () => false);
-      // /clear starts a new session id without session.start, so it takes the saved default here.
-      await applyDefault($, await read($, defaultTtl));
-    }
+    if (e.reason === "clear") await forget($, "conversation cleared", true);
+    else await forget($, "session ended");
     return next(e);
   });
   on("classic.PostModelSwitch", async ($, e, next) => {

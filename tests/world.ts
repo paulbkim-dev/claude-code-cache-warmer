@@ -3,6 +3,7 @@ import type { Engine } from "claude-code/testing";
 import type { AllTime } from "../types";
 import type {
   ConfigRow,
+  ConfigValue,
   ModelForkResult,
   On,
   PaneOpenArgs,
@@ -80,13 +81,20 @@ const stubBlits = (on: On) => {
 
 // The /config rows the mod lists, and each value it sets.
 const stubConfig = (on: On, config: ConfigRow[]) => {
-  const configSets: unknown[] = [];
+  const configSets: { key: string; value: ConfigValue }[] = [];
   on("config.set", (_, e) => {
-    configSets.push(e.value);
+    configSets.push({ key: e.key, value: e.value });
     return { value: e.value };
   });
-  on("config.list", () => ({ value: config }));
-  return configSets;
+  let held: (() => Promise<void>) | undefined;
+  on("config.list", async () => {
+    const until = held;
+    held = undefined;
+    await until?.();
+    return { value: config };
+  });
+  const holdConfigList = (until: () => Promise<void>) => { held = until; };
+  return { configSets, holdConfigList };
 };
 
 // The mod's $.store, held in memory where a test can read it.
@@ -94,18 +102,31 @@ const stubConfig = (on: On, config: ConfigRow[]) => {
 const stubStore = (on: On, entries: Record<string, Partial<AllTime>>) => {
   const stored = new Map<string, unknown>(Object.entries(entries));
   let held: (() => Promise<void>) | undefined;
-  on("store.get", (_, e) => ({ value: stored.get(e.key) }));
+  let readError: string | undefined;
+  on("store.get", (_, e) => {
+    if (readError !== undefined) {
+      const deny = readError;
+      readError = undefined;
+      return { deny };
+    }
+    return { value: stored.get(e.key) };
+  });
   on("store.set", async (_, e) => {
     const until = held;
     held = undefined;
-    await until?.();
+    try {
+      await until?.();
+    } catch (error) {
+      return { deny: error instanceof Error ? error.message : String(error) };
+    }
     stored.set(e.key, e.value);
     return { value: undefined };
   });
   const holdStoreSet = (until: () => Promise<void>) => {
     held = until;
   };
-  return { stored, holdStoreSet };
+  const failStoreGet = (reason: string) => { readError = reason; };
+  return { stored, failStoreGet, holdStoreSet };
 };
 
 // Files the mod reads and writes, held in memory; each write is recorded whole.
@@ -169,7 +190,8 @@ const stubTurns = (on: On) => {
       reason: "answer",
     });
   };
-  return { forks, prompt, replies };
+  const setTurnUsage = (usage: TurnUsage) => { next = usage; };
+  return { forks, prompt, replies, setTurnUsage };
 };
 
 export const world = (
@@ -180,15 +202,22 @@ export const world = (
 ) => {
   const clock = mock.clock(on, { now: START });
   mock.env(on, env);
-  const { stored, holdStoreSet } = stubStore(on, store);
+  const { stored, failStoreGet, holdStoreSet } = stubStore(on, store);
   const { files, writes } = stubFiles(on);
   on("session.id", () => ({ value: SESSION_ID }));
   const envSets: [string, string | undefined][] = [];
+  let envError: string | undefined;
   on("env.set", (_, e) => {
+    if (envError !== undefined) {
+      const deny = envError;
+      envError = undefined;
+      return { deny };
+    }
     envSets.push([e.name, e.value]);
     return { value: {} };
   });
-  const configSets = stubConfig(on, config);
+  const failEnvSet = (reason: string) => { envError = reason; };
+  const { configSets, holdConfigList } = stubConfig(on, config);
   on("command.register", () => ({ value: { command: "cache-warmer" } }));
   on("session.start", (_, e) => ({ cwd: e.cwd }));
   const { opened, panes } = stubPanes(on);
@@ -211,11 +240,14 @@ export const world = (
     // SAFETY: h of a Text element with one string child draws that element.
     return h(Text, {}, "engine band") as RenderElement;
   });
-  const { forks, prompt, replies } = stubTurns(on);
+  const { forks, prompt, replies, setTurnUsage } = stubTurns(on);
   return {
     blits,
     clock,
     files,
+    failEnvSet,
+    failStoreGet,
+    holdConfigList,
     holdStoreSet,
     stored,
     writes,
@@ -228,6 +260,7 @@ export const world = (
     panes,
     prompt,
     replies,
+    setTurnUsage,
   };
 };
 
@@ -263,11 +296,12 @@ export const mountPane = (
     viewport: { columns: 200, rows: 24 },
   });
 
-export const mountBand = ($: Engine) =>
+export const mountBand = ($: Engine, requestId = "test-band") =>
   $.ui.mount({
     plugin: "cache-warmer",
     surface: "terminal",
     component: "AbovePrompt",
+    requestId,
     props: {
       hasSurvey: false,
       isCollapsed: false,

@@ -69,7 +69,7 @@ test(
     expect(await pane.find({ text: "  covers 27m30s idle" })).toBeDefined();
     expect(await pane.find({ text: "  covers 5h30m idle" })).toBeDefined();
     await pane.press({ key: "idle:5m:+" });
-    expect(configSets).toEqual([6]);
+    expect(configSets).toEqual([{ key: "cache-warmer.idle5m", value: 6 }]);
     expect(await pane.find({ text: "  covers 32m idle" })).toBeDefined();
     await pane.unmount();
     await prompt($, "t2");
@@ -89,7 +89,7 @@ test(
     const pane = await mountPane($, "terminal");
     await pane.press({ key: "menu:config" });
     await pane.press({ key: "toggle:default" });
-    expect(configSets).toEqual(["1h"]);
+    expect(configSets).toEqual([{ key: "cache-warmer.ttl", value: "1h" }]);
     expect(await pane.find({ key: "toggle:default" })).toMatchObject({
       props: { label: "○ 5m  ● 1h" },
     });
@@ -99,16 +99,24 @@ test(
     // /config saves it too, without the refusal 0.5 gave.
     const answer = await $.config.set({
       key: "cache-warmer.ttl",
-      value: "1h",
+      value: "5m",
       previous: "1h",
       provider: { plugin: "cache-warmer", tier: "user" },
       origin: { kind: "composer" },
     });
     expect(answer.deny).toBeUndefined();
+    expect(await pane.find({ key: "toggle:default" })).toMatchObject({
+      props: { label: "● 5m  ○ 1h" },
+    });
     expect(envSets).toEqual([["CLAUDE_CODE_PROMPT_CACHE_TTL", "5m"]]);
     // /clear starts a new session, which takes the saved default; unlocked, a new default applies at once.
+    await pane.press({ key: "toggle:default" });
+    expect(envSets).toEqual([["CLAUDE_CODE_PROMPT_CACHE_TTL", "5m"]]);
     await $.session.end(clear);
-    expect(envSets.at(-1)).toEqual(["CLAUDE_CODE_PROMPT_CACHE_TTL", "1h"]);
+    expect(envSets).toEqual([
+      ["CLAUDE_CODE_PROMPT_CACHE_TTL", "5m"],
+      ["CLAUDE_CODE_PROMPT_CACHE_TTL", "1h"],
+    ]);
     await pane.press({ key: "toggle:default" });
     expect(envSets.at(-1)).toEqual(["CLAUDE_CODE_PROMPT_CACHE_TTL", "5m"]);
     await pane.unmount();
@@ -145,7 +153,7 @@ test(
       /^ +This session +All time$/,
       /^Refreshes +3 +13$/,
       /^Warming fee +\$0\.13 +\$1\.13$/,
-      /^ {2}no prompt followed +\$0\.04 +\$0\.29$/,
+      /^ {2}no kept prompt +\$0\.04 +\$0\.29$/,
       /^Prompts kept +1 +3$/,
       /^Rewrites avoided +\$0\.72 +\$3\.72$/,
       /^Net saved +\$0\.59 +\$2\.59$/,
@@ -158,7 +166,7 @@ test(
     await clock.advance(270_000);
     await $.session.end(clear);
     expect(
-      await pane.find({ text: /^ {2}no prompt followed +\$0\.09 +\$0\.34$/ }),
+      await pane.find({ text: /^ {2}no kept prompt +\$0\.09 +\$0\.34$/ }),
     ).toBeDefined();
     expect(stored.get("allTime")).toMatchObject({
       since,
@@ -332,5 +340,97 @@ test(
     });
     await clock.advance(10 * MINUTE);
     expect(forks).toHaveLength(0);
+  },
+);
+
+test("debug mode can be turned off when the debug log directory is unavailable", async ($, on) => {
+  world(on);
+  await start($);
+  const pane = await mountPane($, "terminal");
+  await pane.press({ key: "menu:debug" });
+  expect(await pane.find({ text: "Log: unavailable" })).toBeDefined();
+  await pane.press({ key: "menu:debug" });
+  expect(await pane.find({ text: "› Debug mode · off" })).toBeDefined();
+  expect(await pane.find({ text: "Log: unavailable" })).toBeUndefined();
+  await pane.unmount();
+});
+
+test("bridged savings use the whole prompt's price tier and credit only tokens read", async ($, on) => {
+  const { clock, prompt, stored } = world(on);
+  await start($);
+  await prompt($, "t1", turnUsage("claude-haiku-5-5", 90_000, 20_000));
+  await clock.advance(30 * MINUTE);
+  await prompt($, "t2", turnUsage("claude-haiku-5-5", 90_000, 20_000));
+  // $0.625 write - $0.05 read per million in the long tier.
+  near((stored.get("allTime") as { bridgedUsd: number })?.bridgedUsd, 0.05175);
+});
+
+test("kept savings use the whole prompt's price tier and credit only tokens read", { options: { ttl: "5m" } }, async ($, on) => {
+  const { clock, prompt, stored, replies, forks, setTurnUsage } = world(on);
+  const haiku = turnUsage("claude-haiku-5-5", 90_000, 20_000);
+  await start($);
+  replies.push({ isAnswered: true, text: "ok", usage: {
+    input_tokens: 0, output_tokens: 5,
+    cache_read_input_tokens: 110_000, cache_creation_input_tokens: 0,
+  } });
+  await $.turn.start({ text: "x", turnId: "t1" });
+  setTurnUsage(haiku);
+  for await (const _ of $.turn.step({ turnId: "t1", index: 0, model: haiku.model, messageCount: 1 })) {}
+  await clock.advance(6 * MINUTE);
+  expect(forks).toHaveLength(1);
+  await prompt($, "t2", haiku);
+  expect(stored.get("allTime")).toMatchObject({ kept: 1 });
+  near((stored.get("allTime") as { keptUsd: number })?.keptUsd, 0.05175);
+});
+
+test(
+  "a fork waits for the replacement anchor write before dispatching",
+  { options: { ttl: "5m" } },
+  async ($, on) => {
+    const { clock, forks, prompt, stored } = world(on);
+    on("session.end", (_, e) => ({ sessionId: e.sessionId }));
+    let release: () => void = () => undefined;
+    let isHeld = false;
+    let heldOnce = false;
+    const secondAt = START + 6 * MINUTE;
+    on("state.set", async (_, e, next) => {
+      const value = e.value;
+      if (e.key === "warming" && value && typeof value === "object" && "anchor" in value) {
+        const { anchor } = value;
+        if (
+          anchor && typeof anchor === "object" && "at" in anchor &&
+          anchor.at === secondAt && !heldOnce
+        ) {
+          heldOnce = true;
+          await new Promise<void>((resolve) => {
+            isHeld = true;
+            release = resolve;
+          });
+        }
+      }
+      return next(e);
+    });
+    await start($);
+    await prompt($, "t1");
+    await clock.advance(6 * MINUTE);
+    const second = prompt($, "t2");
+    await clock.advance(0);
+    expect(isHeld).toBe(true);
+    await clock.advance(3 * MINUTE);
+    expect(forks).toHaveLength(1);
+    release();
+    await second;
+    await clock.advance(90_000 - 1);
+    expect(forks).toHaveLength(1);
+    await clock.advance(1);
+    expect(forks).toHaveLength(2);
+    await $.session.end({
+      reason: "prompt_input_exit",
+      sessionId: "s1",
+      resume: { id: "s1" },
+    });
+    const allTime = stored.get("allTime");
+    expect(allTime).toMatchObject({ refreshes: 2, kept: 1 });
+    near((allTime as { wastedUsd: number }).wastedUsd, 0.043852);
   },
 );

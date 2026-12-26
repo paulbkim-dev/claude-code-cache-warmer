@@ -27,14 +27,14 @@ test(
     expect(answer.text).toBe(
       "Cache lifetime 1h; refreshes every 54m. The next request rewrites the cache once.",
     );
-    expect(configSets).toEqual(["1h"]);
+    expect(configSets).toEqual([{ key: "cache-warmer.ttl", value: "1h" }]);
     expect(envSets.at(-1)).toEqual(["CLAUDE_CODE_PROMPT_CACHE_TTL", "1h"]);
     const pane = await mountPane($, "terminal");
     await pane.press({ key: "menu:config" });
     await pane.press({ key: "toggle:ttl" });
     expect(envSets.at(-1)).toEqual(["CLAUDE_CODE_PROMPT_CACHE_TTL", "5m"]);
     await pane.press({ key: "toggle:ttl" });
-    expect(configSets).toEqual(["1h"]);
+    expect(configSets).toEqual([{ key: "cache-warmer.ttl", value: "1h" }]);
     expect(
       await pane.find({ text: "Refreshes every 54m · idle limit 5 refreshes" }),
     ).toBeDefined();
@@ -87,7 +87,7 @@ test(
     expect(allowed.text).toBe(
       "Cache lifetime 1h; refreshes every 54m. The next request rewrites the cache once.",
     );
-    expect(configSets).toEqual(["1h"]);
+    expect(configSets).toEqual([{ key: "cache-warmer.ttl", value: "1h" }]);
   },
 );
 

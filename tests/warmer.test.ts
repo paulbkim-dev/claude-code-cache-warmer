@@ -142,7 +142,7 @@ test(
 );
 
 test(
-  "a small idle prompt is not worth a refresh, and the pane says why",
+  "a small running prompt is not worth a refresh, and the pane says why",
   { options: { ttl: "5m" } },
   async ($, on) => {
     const { clock, forks, prompt } = world(on);
@@ -331,5 +331,223 @@ test(
       }),
     ).toBeDefined();
     await pane.unmount();
+  },
+);
+
+test(
+  "finishing a turn cancels warming when the prompt only qualifies during the run",
+  { options: { ttl: "5m" } },
+  async ($, on) => {
+    const { clock, forks, prompt } = world(on);
+    await start($);
+    await prompt($, "t1", turnUsage(SONNET, 149_000, 1000));
+    const pane = await mountPane($, "terminal");
+    expect(await pane.find({
+      text: /^Stopped: 150\.0k tokens.*200\.0k break-even.*\(idle\)/,
+    })).toBeDefined();
+    await pane.unmount();
+    await clock.advance(10 * MINUTE);
+    expect(forks).toHaveLength(0);
+  },
+);
+
+for (const operation of ["read", "write"] as const) {
+  test(
+    `a failed initial all-time ${operation} keeps warming and later saves working`,
+    { options: { ttl: "5m" } },
+    async ($, on) => {
+      const { clock, failStoreGet, forks, holdStoreSet, logged, prompt, stored } = world(on);
+      if (operation === "write") {
+        holdStoreSet(() => Promise.reject(new Error("fixture store write failed")));
+      } else {
+        failStoreGet("fixture store read failed");
+        stored.set("allTime", { since: START, refreshes: 5 });
+      }
+      await start($);
+      const pane = await mountPane($, "terminal");
+      await pane.press({ key: "menu:analytics" });
+      if (operation === "read") {
+        expect(await pane.find({ text: "All-time totals unavailable" })).toBeDefined();
+        expect(await pane.find({ text: /^All time since/ })).toBeUndefined();
+        expect(await pane.find({ text: /^Refreshes +0 +—$/ })).toBeDefined();
+      }
+      await prompt($, "t1");
+      expect(logged.some((line) => line.includes(`fixture store ${operation} failed`))).toBe(true);
+      await clock.advance(270_000);
+      expect(forks).toHaveLength(1);
+      expect(stored.get("allTime")).toMatchObject({ refreshes: operation === "read" ? 6 : 1 });
+      expect(await pane.find({ text: "All-time totals unavailable" })).toBeUndefined();
+      expect(await pane.find({ text: /^All time since/ })).toBeDefined();
+      if (operation === "read")
+        expect(await pane.find({ text: /^Refreshes +1 +6$/ })).toBeDefined();
+      await pane.unmount();
+    },
+  );
+}
+
+for (const invalidated of ["deadline", "clear", "idle limit"] as const) {
+  test(
+    `a stalled notice cannot dispatch a fork after ${invalidated}`,
+    { options: { ttl: "5m" } },
+    async ($, on) => {
+      const { clock, forks, holdConfigList, prompt } = world(on);
+      on("session.end", (_, e) => ({ sessionId: e.sessionId }));
+      const setLimit = (value: number, previous: number) => $.config.set({
+        key: "cache-warmer.idle5m",
+        value,
+        previous,
+        provider: { plugin: "cache-warmer", tier: "user" },
+        origin: { kind: "composer" },
+      });
+      await start($);
+      await prompt($, "t1");
+      let release: () => void = () => undefined;
+      let isHeld = false;
+      holdConfigList(() => new Promise<void>((resolve) => {
+        isHeld = true;
+        release = resolve;
+      }));
+      await clock.advance(270_000);
+      expect(isHeld).toBe(true);
+      expect(forks).toHaveLength(0);
+      if (invalidated === "clear")
+        await $.session.end({ reason: "clear", sessionId: "s1", resume: { id: "s1" } });
+      else if (invalidated === "idle limit")
+        await setLimit(0, 5);
+      else
+        await clock.advance(16_000);
+      release();
+      await clock.advance(1);
+      expect(forks).toHaveLength(0);
+      const band = await mountBand($);
+      expect(await band.find({ text: /Refreshing cache/ })).toBeUndefined();
+      await band.unmount();
+      if (invalidated === "idle limit") await setLimit(5, 0);
+      await prompt($, "t2");
+      await clock.advance(270_000);
+      expect(forks).toHaveLength(1);
+    },
+  );
+}
+
+for (const overlap of ["another clear", "a new prompt"] as const) {
+  test(
+    `a clear overlapped by ${overlap} accounts for the detached fee once`,
+    { options: { ttl: "5m" } },
+    async ($, on) => {
+      const { clock, envSets, forks, holdStoreSet, prompt, stored } = world(on);
+      on("session.end", (_, e) => ({ sessionId: e.sessionId }));
+      await start($);
+      await prompt($, "t1");
+      await clock.advance(270_000);
+      if (overlap === "a new prompt") {
+        await $.config.set({
+          key: "cache-warmer.ttl",
+          value: "1h",
+          previous: "5m",
+          provider: { plugin: "cache-warmer", tier: "user" },
+          origin: { kind: "composer" },
+        });
+      }
+      let entered: () => void = () => undefined;
+      const writing = new Promise<void>((resolve) => { entered = resolve; });
+      let release: () => void = () => undefined;
+      holdStoreSet(() => new Promise<void>((resolve) => {
+        release = resolve;
+        entered();
+      }));
+      const clear = { reason: "clear", sessionId: "s1", resume: { id: "s1" } } as const;
+      const first = $.session.end(clear);
+      await writing;
+      const second = overlap === "another clear" ? $.session.end(clear) : prompt($, "t2");
+      await clock.advance(1);
+      release();
+      await Promise.all([first, second]);
+      if (overlap === "a new prompt") {
+        expect(envSets.at(-1)).toEqual(["CLAUDE_CODE_PROMPT_CACHE_TTL", "1h"]);
+        const pane = await mountPane($, "terminal");
+        expect(await pane.find({ text: /^Next refresh in 54m · idle/ })).toBeDefined();
+        await pane.press({ key: "menu:config" });
+        expect(await pane.find({ text: /^  locked: \/clear or a new session unlocks it$/ })).toBeDefined();
+        expect(await pane.find({ key: "toggle:ttl" })).toBeUndefined();
+        await pane.unmount();
+        await clock.advance(54 * MINUTE);
+        expect(forks).toHaveLength(2);
+      } else {
+        await clock.advance(270_000);
+        expect(forks).toHaveLength(1);
+      }
+      expect(stored.get("allTime")).toMatchObject({ wastedUsd: 0.043852 });
+    },
+  );
+}
+
+
+for (const [stalled, invalidated] of [
+  ["warming", "deadline"],
+  ["warming", "idle limit"],
+  ["idleLimits", "idle limit"],
+] as const) {
+  test(
+    `a stalled ${stalled} read cannot dispatch a fork after ${invalidated}`,
+    { options: { ttl: "5m" } },
+    async ($, on) => {
+      const { clock, forks, holdConfigList, prompt } = world(on);
+      let holdRead = false;
+      let isHeld = false;
+      let release: () => void = () => undefined;
+      on("state.get", async (_, e, next) => {
+        const snapshot = await next(e);
+        if (e.key === stalled && holdRead) {
+          holdRead = false;
+          await new Promise<void>((resolve) => {
+            isHeld = true;
+            release = resolve;
+          });
+        }
+        return snapshot;
+      });
+      await start($);
+      await prompt($, "t1");
+      holdConfigList(async () => { holdRead = true; });
+      await clock.advance(270_000);
+      expect(isHeld).toBe(true);
+      if (invalidated === "idle limit") {
+        await $.config.set({
+          key: "cache-warmer.idle5m",
+          value: 0,
+          previous: 5,
+          provider: { plugin: "cache-warmer", tier: "user" },
+          origin: { kind: "composer" },
+        });
+      } else {
+        await clock.advance(16_000);
+      }
+      release();
+      await clock.advance(1);
+      expect(forks).toHaveLength(0);
+    },
+  );
+}
+
+
+test(
+  "a clear that cannot set the lifetime still accounts for its detached fee",
+  { options: { ttl: "5m" } },
+  async ($, on) => {
+    const { clock, failEnvSet, forks, prompt, stored } = world(on);
+    on("session.end", (_, e) => ({ sessionId: e.sessionId }));
+    await start($);
+    await prompt($, "t1");
+    await clock.advance(270_000);
+    failEnvSet("fixture lifetime update denied");
+    await $.session.end({ reason: "clear", sessionId: "s1", resume: { id: "s1" } });
+    expect(stored.get("allTime")).toMatchObject({ wastedUsd: 0.043852 });
+    const pane = await mountPane($, "terminal");
+    expect(await pane.find({ text: /^Stopped: conversation cleared\./ })).toBeDefined();
+    await pane.unmount();
+    await prompt($, "t2");
+    await clock.advance(270_000);
+    expect(forks).toHaveLength(2);
   },
 );

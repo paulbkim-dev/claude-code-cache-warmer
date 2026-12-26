@@ -1,7 +1,7 @@
 import { expect, test } from "claude-code/testing";
 import type { ConfigRow, ConfigValue } from "claude-code";
 
-import { TERMINAL_DEFAULT, cellsOf } from "../hooks/mascot";
+import { TERMINAL_DEFAULT } from "../hooks/mascot";
 import { focusRowsOf } from "../hooks/pane";
 import {
   MINUTE,
@@ -128,16 +128,25 @@ for (const [theme, colors, drawn, background] of [
   ["auto", "", "dark", 0x262626],
 ] as const)
   test(`with theme ${theme} and COLORFGBG "${colors}", the still pane draws Clawd for a ${drawn} background`, async ($, on) => {
-    const { blits } = world(on, colors ? { COLORFGBG: colors } : {}, [
+    const { blits, clock } = world(on, colors ? { COLORFGBG: colors } : {}, [
       rowOf("reduceMotion", true),
       rowOf("theme", theme),
     ]);
     await start($);
     await toggle($);
     const pane = await mountPane($, "terminal");
-    expect(
-      (await pane.find({ type: "Raster", key: "mascot" }))?.props,
-    ).toMatchObject({ cells: cellsOf(1, "warming", 3, drawn, background) });
+    const cells = (await pane.find({ type: "Raster", key: "mascot" }))?.props.cells;
+    expect(cells).toBeDefined();
+    const bytes = Uint8Array.from(atob(String(cells)), (c) => c.charCodeAt(0));
+    const raster = new DataView(bytes.buffer);
+    const mugEdge = (3 * 28 + 17) * 12;
+    expect(raster.getUint32(0, true)).toBe(0x20);
+    expect(raster.getUint32(8, true)).toBe(background);
+    expect(raster.getUint32(mugEdge, true)).toBe(0x2580);
+    expect(raster.getUint32(mugEdge + 4, true)).toBe(
+      drawn === "light" ? 0x9a9084 : 0xeee8de,
+    );
+    await clock.advance(330);
     expect(blits).toHaveLength(0);
     await pane.unmount();
   });

@@ -120,7 +120,7 @@ declare module "claude-code" {
       status: Status;
       notice: Notice | null;
       totals: Totals;
-      allTime: AllTime;
+      allTime: AllTime | null;
       now: number;
       warming: Warming;
     };

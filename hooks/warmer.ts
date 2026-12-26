@@ -193,19 +193,18 @@ export const premiumOf = (model: string, usage: Usage): number | null => {
   );
 };
 
-// What losing the entry adds to the next prompt: writing the prefix again instead of reading it.
+const rewritePremiumAt = (p: Price, ttl: Ttl) =>
+  Math.max(0, p.input * WRITE_MULTIPLIER[ttl] - p.cacheRead);
+
+// Losing the entry means rewriting the cached tokens. All input selects the price tier.
 export const missCostOf = (
   model: string,
-  promptTokens: number,
+  cachedTokens: number,
   ttl: Ttl,
+  inputTokens = cachedTokens,
 ): number | null => {
-  const p = rates(model, promptTokens);
-  if (!p) return null;
-  return Math.max(
-    0,
-    (promptTokens * (p.input * WRITE_MULTIPLIER[ttl] - p.cacheRead)) /
-      1_000_000,
-  );
+  const p = rates(model, inputTokens);
+  return p ? (cachedTokens * rewritePremiumAt(p, ttl)) / 1_000_000 : null;
 };
 
 export type Decision = {
@@ -224,12 +223,12 @@ const breakEvenAt = (
   probability: number,
   outputTokens: number,
 ): number | null => {
-  const savedPerToken =
-    probability * (p.input * WRITE_MULTIPLIER[ttl] - p.cacheRead) - p.cacheRead;
+  const savedPerToken = probability * rewritePremiumAt(p, ttl) - p.cacheRead;
   if (savedPerToken <= 0) return null;
-  return Math.ceil(
-    (MIN_SAVINGS_USD * 1_000_000 + outputTokens * p.output) / savedPerToken,
-  );
+  const tokens =
+    (MIN_SAVINGS_USD * 1_000_000 + outputTokens * p.output) / savedPerToken;
+  // An exact boundary can land a few floating-point bits above an integer.
+  return Math.ceil(tokens - Number.EPSILON * tokens * 4);
 };
 
 // A tiered model breaks even in its short tier, or else just over it at the long tier's price.
@@ -255,14 +254,16 @@ export const decide = (
   outputTokens: number,
 ): Decision | null => {
   const entry = entryOf(model);
-  const missUsd = missCostOf(model, promptTokens, ttl);
-  if (!entry || missUsd === null || promptTokens <= 0) return null;
+  if (!entry || promptTokens <= 0) return null;
   const p = priceAt(entry, promptTokens);
+  const missUsd = (promptTokens * rewritePremiumAt(p, ttl)) / 1_000_000;
   const warmUsd =
     (promptTokens * p.cacheRead + outputTokens * p.output) / 1_000_000;
   const probability = phase === "idle" ? IDLE_CONTINUATION : 1;
-  const expectedUsd = probability * missUsd - warmUsd;
-  const isWarm = expectedUsd >= MIN_SAVINGS_USD;
+  const grossUsd = probability * missUsd;
+  const expectedUsd = grossUsd - warmUsd;
+  const rounding = Number.EPSILON * Math.max(grossUsd, warmUsd) * 4;
+  const isWarm = expectedUsd + rounding >= MIN_SAVINGS_USD;
   const breakEven = isWarm
     ? null
     : breakEvenOf(entry, ttl, probability, outputTokens);

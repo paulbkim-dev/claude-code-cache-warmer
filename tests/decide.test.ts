@@ -66,3 +66,11 @@ test("Haiku 5.5 takes its long-prompt price over 100,000 tokens", () => {
     "50.0k tokens is below the 100.0k break-even on claude-haiku-5-5 at 5m (run)",
   );
 });
+
+test("a Sonnet idle prompt includes the exact profit threshold", () => {
+  for (const [tokens, warms] of [[199_999, false], [200_000, true], [200_001, true]] as const) {
+    const decision = decide(SONNET, tokens, "5m", "idle", 200);
+    expect(decision?.isWarm).toBe(warms);
+    if (!warms) expect(decision?.reason).toMatch(/200\.0k break-even/);
+  }
+});

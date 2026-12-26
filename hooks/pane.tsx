@@ -37,7 +37,7 @@ export type PaneData = {
   bandStyle: BandStyle;
   state: Status;
   totals: Totals;
-  allTime: AllTime;
+  allTime: AllTime | null;
   list: Refresh[];
   logPath: string;
   at: number;
@@ -211,7 +211,7 @@ const debugCellsOf = (one: Refresh, at: number) => [
   one.savesUsd === null ? "" : formatUsd(one.savesUsd),
 ];
 
-const logTextOf = (path: string) => `Log: ${path}`;
+const logTextOf = (path: string) => `Log: ${path || "unavailable"}`;
 
 // Rows the main page's column takes at `width`, all but the debug table's refreshes, which take the rows left.
 const columnRowsOf = (
